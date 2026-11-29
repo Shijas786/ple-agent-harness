@@ -6,7 +6,8 @@
 Commit: `[[40-character SHA]]` · Repository: https://github.com/Shijas786/ple-agent-harness (Project Links)
 
 **In one line:** a licensed engineer never stamps a calculation nobody checked, so this harness does not let the
-model hand in a deliverable until it has audited it, from disk, as a second engineer would.
+model hand in a deliverable until a second engineer, a fresh model conversation that never saw the first one's
+reasoning, has checked the files on disk.
 
 ## Who this is for
 
@@ -24,8 +25,13 @@ harness is built around what that person does, in this order (Fig. 1).
    own checks run on the delivered files.
 3. **`view_image`.** Renders a PDF page or picture in the task container and shows it to the model, with dpi and
    crop to read a callout. Uses Gemini's image input; no provider-hosted tool is used.
-4. **Audit pass.** The finished answer is sent back once for an independent check against the task.
-5. **Deadline stop.** A summary is forced three minutes before the limit.
+4. **Blind checker.** The finished package goes to a fresh conversation with read-only tools that sees only the task,
+   the files and the summary, recomputes key results from the inputs, and returns findings with evidence. Shared
+   context means shared mistakes; a checker that never saw the builder's reading of the drawings cannot share them.
+   [[findings per task, share that were real, points recovered, from the checker-off run]]
+5. **Audit pass.** The builder treats the findings as claims, verifies them, fixes what holds, re-checks every
+   deliverable against the task.
+6. **Deadline stop.** A summary is forced three minutes before the limit.
 
 The base is the kit's `custom-openai` sample (streaming, retries, compaction). The harness never identifies a task.
 

@@ -22,11 +22,14 @@ kept), with four additions aimed at long engineering tasks:
 - `view_image`, which shows the model a PDF page or picture (drawings, plans);
 - an engineering working method in the system prompt (requirements ledger,
   feasibility before optimality, compute and check the way the grader does);
-- an audit pass: a finished answer is sent back once for an independent check
-  of every deliverable against the task before it is accepted.
+- a blind checker: a finished answer is handed to a second engineer, a fresh
+  conversation that sees only the task, the files on disk and the builder's
+  summary (none of its reasoning), and whose findings go back to the builder;
+- an audit pass: the builder then re-checks every deliverable against the task
+  and fixes what the checker or its own audit found, before it is accepted.
 
 Each addition has a switch (`HARNESS_PROBE`, `HARNESS_VISION`, `HARNESS_GUIDE`,
-`HARNESS_REVIEW_PASSES`) so its effect can be measured. Nothing here looks at
+`HARNESS_CHECKER`, `HARNESS_REVIEW_PASSES`) so its effect can be measured. Nothing here looks at
 which task is running.
 
 Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. Other
@@ -88,7 +91,11 @@ VISION = os.environ.get("HARNESS_VISION", "1") != "0"
 REVIEW_PASSES = int(os.environ.get("HARNESS_REVIEW_PASSES", "1"))
 # GUIDE: the engineering working method in the system prompt.
 GUIDE = os.environ.get("HARNESS_GUIDE", "1") != "0"
+# CHECKER: before each audit, a blind checker reviews the files independently.
+CHECKER = os.environ.get("HARNESS_CHECKER", "1") != "0"
 REVIEW_MIN_SEC = 600  # an audit starts only with this much time left
+CHECKER_MAX_SEC = 1800  # the checker gets a quarter of the time left, at most this
+CHECKER_TOOLS = ("bash", "read_file")
 IMAGE_TOKENS = 1500  # what one image counts for in the prompt estimate
 MAX_IMAGES = 8  # images kept in the conversation; older ones are dropped
 IMAGE_MAX_BYTES = 3_500_000
@@ -236,6 +243,38 @@ superseded or conflicting input, a missed note on a drawing, an item of the task
 truncated section, an objective improved at the cost of a constraint.
 Fix everything you find, re-run the checks, and then answer without calling a tool with your complete final \
 summary (not just the changes): each file's path, the key results with units, assumptions, and anything unmet."""
+
+CHECKER_SYSTEM = """You are the checking engineer. Another engineer has finished the task below and handed in \
+the files in {workdir}. You did not see how they worked; you see the task, the files, and their summary. Check the \
+work independently, the way a licensed engineer checks a colleague's package before it is issued: you are not \
+there to redo it, but to find what is wrong or missing.
+
+Use bash and read_file{vision} to inspect the files and to recompute key results yourself, in scripts, from the \
+task's inputs (not from their numbers). Do not edit, move or delete any file the task delivers; scratch work goes \
+in /tmp. Look for: deliverables missing, misnamed, unparseable or incomplete; requirements of the task not \
+addressed; hard constraints not met (run the check); numbers that disagree with your recomputation, with each \
+other or with the summary; unit slips; wrong code clause, table row or load case; inputs taken from a superseded \
+or conflicting document; drawing notes missed; unstated assumptions.
+
+You have about {minutes} minutes. Finish by answering without calling a tool with a numbered list of findings, \
+most serious first. Each finding: where (file and location), what is wrong, the evidence (your value against \
+theirs, or the clause), and the fix. Say plainly when something checked out. If you find nothing wrong, say so."""
+
+CHECKER_TASK = """THE TASK
+{instruction}
+
+THE ENGINEER'S SUMMARY
+{summary}{probe}"""
+
+CHECKER_REPORT = """An independent checking engineer reviewed your deliverables, seeing only the task, the files \
+on disk and your summary. Their findings:
+
+{findings}
+
+Treat each finding as a claim to verify, not as an order: check it against the task and the inputs, fix the ones \
+that hold, and keep your work where the checker is wrong.
+
+"""
 
 MCP_DIRECT = """
 
@@ -1183,7 +1222,14 @@ class Agent:
           self.reviews += 1
           nudges, head = 0, ""
           await self.session.log(f"review pass {self.reviews}")
-          self.messages.append({"role": "user", "content": REVIEW_PROMPT})
+          findings = await self.check(text) if CHECKER else ""
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  CHECKER_REPORT.format(findings=findings) if findings else ""
+              )
+              + REVIEW_PROMPT,
+          })
           continue
         if visible(reply.text) or nudges >= 2:
           return text or self.session.final_message
@@ -1224,6 +1270,27 @@ class Agent:
       return False
     left = self.session.time_left()
     return left is None or left > self.finish_margin + REVIEW_MIN_SEC
+
+  async def check(self, summary: str) -> str:
+    """Has a blind checker review the deliverables; returns its findings.
+
+    The checker is a fresh conversation with read-only tools that sees the
+    task, the files and `summary`, never this conversation, so it cannot share
+    the builder's mistakes of reading. It gets a quarter of the time left (at
+    most CHECKER_MAX_SEC). Any failure returns "" and the audit runs without it.
+    """
+    left = self.session.time_left()
+    budget = CHECKER_MAX_SEC if left is None else min(
+        CHECKER_MAX_SEC, (left - self.finish_margin) / 4
+    )
+    checker = Checker(self.session, budget)
+    try:
+      findings = await checker.review(summary, await self.probe())
+    except (openai.OpenAIError, OutOfTime, CutOff, taskbridge.TaskError) as exc:
+      await self.session.log(f"checker failed: {type(exc).__name__}: {exc}")
+      return ""
+    await self.session.log(f"checker: {findings[:400]}")
+    return findings
 
   async def probe(self) -> str:
     """Lists the working directory's files and the container's tools.
@@ -2247,3 +2314,84 @@ async def solve(session: taskbridge.Session) -> str:
 
 if __name__ == "__main__":
   taskbridge.run(solve)
+
+
+class Checker(Agent):
+  """A read-only second engineer with its own conversation and time budget."""
+
+  def __init__(self, session: taskbridge.Session, budget: float):
+    super().__init__(session)
+    self.tools = [t for t in self.tools if t["function"]["name"] in CHECKER_TOOLS]
+    if self.vision:
+      self.tools.append(VIEW_IMAGE)
+    left = session.time_left()
+    # Agent.complete and the loop below stop at finish_margin seconds left,
+    # so the checker's deadline is `budget` seconds from now.
+    self.finish_margin = 0 if left is None else max(0, left - budget)
+    self.budget = budget
+
+  async def review(self, summary: str, probe: str) -> str:
+    """Runs the check and returns the findings text."""
+    self.messages = [
+        {
+            "role": "system",
+            "content": CHECKER_SYSTEM.format(
+                workdir=self.session.workdir,
+                vision=", view_image" if self.vision else "",
+                minutes=max(1, int(self.budget / 60)),
+            ),
+        },
+        {
+            "role": "user",
+            "content": CHECKER_TASK.format(
+                instruction=self.session.instruction,
+                summary=summary,
+                probe=probe,
+            ),
+        },
+    ]
+    while True:
+      left = self.session.time_left()
+      if left is not None and left < self.finish_margin:
+        return await self.finish("Your time for the check is up.")
+      reply = await self.complete()
+      if reply.text or reply.calls:
+        self.messages.append(reply.message())
+      if not reply.calls:
+        text = visible(reply.text)
+        if text:
+          return text
+        self.messages.append({
+            "role": "user",
+            "content": "Answer with your numbered list of findings.",
+        })
+        continue
+      for call in reply.calls.values():
+        args = parse_arguments(call)
+        name = call["name"]
+        if not isinstance(args, dict):
+          result = args
+        elif name not in {t["function"]["name"] for t in self.tools}:
+          result = f"error: the checker has no tool named {name}"
+        else:
+          result = await self.run_tool(name, args)
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+      self.attach_images()
+      if self.prompt_tokens > self.compact_at():
+        await self.compact()
+
+  async def finish(self, why: str) -> str:
+    """Asks for the findings so far when the checker's time is up."""
+    self.messages.append({
+        "role": "user",
+        "content": f"{why} Answer now with your numbered list of findings.",
+    })
+    try:
+      reply = await self.complete(
+          tool_choice="none", reserve=max(0, self.finish_margin - 120)
+      )
+    except (CutOff, openai.OpenAIError, OutOfTime):
+      return ""
+    return visible(reply.text)

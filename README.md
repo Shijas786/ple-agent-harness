@@ -7,14 +7,15 @@ deliverables, on any of the Google-sponsored models (`submission.yaml` declares 
 
 It is built on the `custom-openai` reference harness from
 [google-research/ple](https://github.com/google-research/ple) (Apache-2.0), whose model plumbing it keeps, and adds
-four things that engineering work needs.
+five things that engineering work needs.
 
 | Addition | What it does | Switch |
 |---|---|---|
 | Workspace probe | Before the first model call, lists the task's files with sizes and the programs and Python modules the container has, so the first turns go to the task. | `HARNESS_PROBE` |
 | `view_image` | Renders a PDF page or picture inside the task container (PyMuPDF, pypdfium2, poppler or Ghostscript; Pillow) and shows it to the model, with `dpi` and a fractional `crop` to zoom on a drawing callout. Only the newest 8 pictures stay in context. | `HARNESS_VISION` |
 | Engineering method | A system prompt that makes the model keep a requirements ledger, reach a feasible design before optimizing it, compute everything in scripts, and run the task's stated checks on the files as delivered. | `HARNESS_GUIDE` |
-| Audit pass | A finished answer is not accepted at once: the model is sent back, once, to re-read the task and verify every deliverable and constraint from disk as an independent checker, then restate its summary. | `HARNESS_REVIEW_PASSES` |
+| Blind checker | When the model says it is done, a second engineer checks the package: a fresh conversation that sees only the task, the files on disk and the builder's summary, never the builder's reasoning, so it cannot inherit its misreadings. It has read-only tools, recomputes key results from the inputs, and returns numbered findings with evidence. | `HARNESS_CHECKER` |
+| Audit pass | The builder receives the checker's findings as claims to verify, not orders, re-reads the task, verifies every deliverable and constraint from disk, fixes what holds, then restates its summary. | `HARNESS_REVIEW_PASSES` |
 
 Every switch is on by default; setting one to `0` in `submission.yaml`'s `env` turns that addition off, which is how
 the ablations in the writeup were run. The harness never looks at which task it is running: the same prompt, tools
@@ -42,7 +43,7 @@ and loop serve every task.
    than repeated.
 3. Each tool result ends with the minutes left. Old tool results are trimmed, and past `COMPACT_AT_TOKENS` the older
    turns are replaced by the model's own notes.
-4. When the model answers without a tool call, the audit pass runs if at least ten minutes remain. The answer after
+4. When the model answers without a tool call and at least ten minutes remain, the blind checker runs (up to a quarter of the time left, 30 minutes at most), then the audit pass. The answer after
    the audit is the final message.
 5. Three minutes before the limit the harness stops tool use and asks for the summary, so a `done` frame is always
    sent.

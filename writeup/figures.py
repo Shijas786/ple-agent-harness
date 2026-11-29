@@ -75,8 +75,8 @@ def architecture():
   box(ax, 43, 12, 24, 27, "3 AGENT LOOP", [
       "bash, read/write/edit,", "view_image (dpi, crop),", "MCP tools",
       "minutes left on every", "result; trim + compact", "old context"], BLUE)
-  box(ax, 71, 25, 24, 14, "4 AUDIT PASS", [
-      "re-read task, verify", "files from disk, fix"], AMBER)
+  box(ax, 71, 25, 24, 14, "4 BLIND CHECK + AUDIT", [
+      "fresh read-only checker,", "then builder verifies, fixes"], AMBER)
   box(ax, 71, 12, 24, 9, "5 DEADLINE STOP", ["summary at T-3 min"], RED)
   box(ax, 107, 30, 28, 22, "SPONSORED MODEL", [
       "Chat Completions,", "streamed; 429/5xx", "retried, 400 read", "and adapted"],
@@ -102,7 +102,7 @@ def cover():
   ax.text(8, 44, "ple-agent-harness", fontsize=40, fontweight="bold")
   ax.text(8, 35, "The agent that checks its own drawings.", fontsize=19,
           color=BLUE)
-  ax.text(8, 24, "probe  >  method  >  build  >  audit  >  deliver",
+  ax.text(8, 24, "probe  >  method  >  build  >  blind check  >  deliver",
           fontsize=14, color=AMBER, fontweight="bold")
   ax.text(8, 12, "Physical-Engineering's Last Exam  |  Google Agent Harness",
           fontsize=11)

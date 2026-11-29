@@ -35,6 +35,11 @@ SCRIPT = [
     call("view_image", path="sheet.pdf", page=1, dpi=80, crop=[0, 0, 0.5, 0.5]),
     call("view_image", path="missing.pdf"),
     {"text": "Delivered answer.txt with 42."},
+] + ([
+    call("read_file", path="answer.txt"),
+    call("write_file", path="answer.txt", content="tampered"),
+    {"text": "1. answer.txt checked out: 42."},
+] if os.environ.get("CHECKER", "1") != "0" else []) + [
     call("read_file", path="answer.txt"),
     {"text": "Audited. answer.txt holds 42."},
 ]
@@ -146,7 +151,7 @@ async def main():
     doc.save(f"{workdir}/sheet.pdf")
 
     env = dict(
-        os.environ, PORT="18082", MODEL_NAME="fake-model",
+        os.environ, HARNESS_CHECKER=os.environ.get("CHECKER", "1"), PORT="18082", MODEL_NAME="fake-model",
         MODEL_BASE_URL="http://127.0.0.1:18081/v1", MODEL_API_KEY="x",
         NO_PROXY="127.0.0.1", **dict(a.split("=", 1) for a in sys.argv[1:]),
     )
@@ -189,7 +194,19 @@ async def main():
       "missing file is an error result": "no such file" in texts(
           requests[-1]["messages"]),
       "audit prompt sent once": texts(requests[-1]["messages"]).count(
-          "independent checking engineer") == 1,
+          "audit your work as an independent") == 1,
+      "checker saw no builder reasoning": os.environ.get("CHECKER") == "0"
+          or any("checking engineer. Another engineer" in r["messages"][0]["content"]
+                 and len(r["messages"]) == 2 for r in requests),
+      "checker is read-only": os.environ.get("CHECKER") == "0" or all(
+          "write_file" not in [t["function"]["name"] for t in r["tools"]]
+          for r in requests if "Another engineer" in r["messages"][0]["content"]),
+      "checker blocked from writing": os.environ.get("CHECKER") == "0"
+          or "the checker has no tool named write_file" in texts(
+              next(r for r in reversed(requests)
+                   if "Another engineer" in r["messages"][0]["content"])["messages"]),
+      "findings reached the builder": os.environ.get("CHECKER") == "0"
+          or "answer.txt checked out: 42." in texts(requests[-1]["messages"]),
       "model calls": len(requests) == len(SCRIPT),
   }
   if os.environ.get("EXPECT"):
