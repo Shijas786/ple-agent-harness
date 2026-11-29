@@ -95,6 +95,7 @@ GUIDE = os.environ.get("HARNESS_GUIDE", "1") != "0"
 CHECKER = os.environ.get("HARNESS_CHECKER", "1") != "0"
 REVIEW_MIN_SEC = 600  # an audit starts only with this much time left
 CHECKER_MAX_SEC = 1800  # the checker gets a quarter of the time left, at most this
+CHECKER_WRAP_SEC = 120  # kept from the checker budget for its final findings
 CHECKER_TOOLS = ("bash", "read_file")
 IMAGE_TOKENS = 1500  # what one image counts for in the prompt estimate
 MAX_IMAGES = 8  # images kept in the conversation; older ones are dropped
@@ -2362,9 +2363,13 @@ class Checker(Agent):
     if self.vision:
       self.tools.append(VIEW_IMAGE)
     left = session.time_left()
-    # Agent.complete and the loop below stop at finish_margin seconds left,
-    # so the checker's deadline is `budget` seconds from now.
-    self.finish_margin = 0 if left is None else max(0, left - budget)
+    # Agent.complete, tools and the loop below stop at finish_margin seconds
+    # left; the wrap-up in `finish` then has CHECKER_WRAP_SEC, so the checker
+    # ends `budget` seconds from now.
+    self.deadline_margin = 0 if left is None else max(0, left - budget)
+    self.finish_margin = self.deadline_margin + min(
+        CHECKER_WRAP_SEC, budget / 4
+    )
     self.budget = budget
 
   async def review(self, summary: str, probe: str) -> str:
@@ -2430,7 +2435,7 @@ class Checker(Agent):
     })
     try:
       reply = await self.complete(
-          tool_choice="none", reserve=max(0, self.finish_margin - 120)
+          tool_choice="none", reserve=self.deadline_margin
       )
     except (CutOff, openai.OpenAIError, OutOfTime):
       return ""
