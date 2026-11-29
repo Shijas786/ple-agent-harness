@@ -1,0 +1,5 @@
+NOTES.local.md
+*.env
+__pycache__/
+.venv/
+runs/
