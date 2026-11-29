@@ -38,6 +38,7 @@ SCRIPT = [
 ] + ([
     call("read_file", path="answer.txt"),
     call("write_file", path="answer.txt", content="tampered"),
+    call("bash", command="echo scratch > stray.txt"),
     {"text": "1. answer.txt checked out: 42."},
 ] if os.environ.get("CHECKER", "1") != "0" else []) + [
     call("read_file", path="answer.txt"),
@@ -205,6 +206,9 @@ async def main():
           or "the checker has no tool named write_file" in texts(
               next(r for r in reversed(requests)
                    if "Another engineer" in r["messages"][0]["content"])["messages"]),
+      "checker edit flagged to the builder": os.environ.get("CHECKER") == "0"
+          or "stray.txt" in texts(requests[-1]["messages"]).split(
+              "checker changed files")[-1],
       "findings reached the builder": os.environ.get("CHECKER") == "0"
           or "answer.txt checked out: 42." in texts(requests[-1]["messages"]),
       "model calls": len(requests) == len(SCRIPT),

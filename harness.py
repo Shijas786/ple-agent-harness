@@ -836,7 +836,15 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):
+        content = [
+            {"type": "input_image", "image_url": p["image_url"]["url"]}
+            if p.get("type") == "image_url"
+            else {"type": "input_text", "text": p.get("text", "")}
+            for p in content
+        ]
+      items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -1202,7 +1210,9 @@ class Agent:
         # message with null content and no tool calls.
         self.messages.append(reply.message())
       text = visible(head + reply.text)
-      if text:
+      # once an audit has begun, text beside a tool call is progress, not a
+      # summary to fall back on
+      if text and not (reply.calls and self.reviews):
         self.session.final_message = text
       if not reply.calls:
         if visible(reply.text) and reply.finish == "length":
@@ -1284,13 +1294,32 @@ class Agent:
         CHECKER_MAX_SEC, (left - self.finish_margin) / 4
     )
     checker = Checker(self.session, budget)
+    before = await self.fingerprint()
     try:
       findings = await checker.review(summary, await self.probe())
     except (openai.OpenAIError, OutOfTime, CutOff, taskbridge.TaskError) as exc:
       await self.session.log(f"checker failed: {type(exc).__name__}: {exc}")
-      return ""
+      findings = ""
+    after = await self.fingerprint()
+    if before != after:
+      changed = sorted(set(before.splitlines()) ^ set(after.splitlines()))
+      findings += (
+          "\n\nWARNING: the checker changed files in the working directory,"
+          " which it must not do. Check these and restore your version where"
+          " it was changed:\n" + clip("\n".join(changed), 4000)
+      )
     await self.session.log(f"checker: {findings[:400]}")
     return findings
+
+  async def fingerprint(self) -> str:
+    """Returns a checksum list of the working directory's files."""
+    try:
+      return await self.bash(
+          "find . -type f -not -path '*/.git/*' -print0 2>/dev/null"
+          " | sort -z | xargs -0 -r md5sum 2>/dev/null | head -5000"
+      )
+    except taskbridge.TaskError:
+      return ""
 
   async def probe(self) -> str:
     """Lists the working directory's files and the container's tools.
@@ -1323,6 +1352,14 @@ class Agent:
     if not self.pending_images:
       return
     parts: list[dict[str, Any]] = []
+    if len(self.pending_images) > MAX_IMAGES:
+      skipped = [label for label, _ in self.pending_images[:-MAX_IMAGES]]
+      self.pending_images = self.pending_images[-MAX_IMAGES:]
+      parts.append({
+          "type": "text",
+          "text": f"[only the last {MAX_IMAGES} pictures of this turn are"
+          f" shown; view again if needed: {'; '.join(skipped)}]",
+      })
     for label, data in self.pending_images:
       parts.append({"type": "text", "text": label})
       parts.append({
@@ -1338,7 +1375,7 @@ class Agent:
     count = sum(len(images(m)) for m in holders)
     if count > MAX_IMAGES:
       # drop down to half at once, so the cached prompt prefix changes rarely
-      for m in holders:
+      for m in holders[:-1]:  # never the pictures just fetched
         if count <= MAX_IMAGES // 2:
           break
         count -= len(images(m))
@@ -2354,7 +2391,11 @@ class Checker(Agent):
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Your time for the check is up.")
-      reply = await self.complete()
+      try:
+        reply = await self.complete()
+      except (CutOff, OutOfTime):
+        return await self.finish("Your time for the check is up.")
+      arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         self.messages.append(reply.message())
       if not reply.calls:
@@ -2366,8 +2407,7 @@ class Checker(Agent):
             "content": "Answer with your numbered list of findings.",
         })
         continue
-      for call in reply.calls.values():
-        args = parse_arguments(call)
+      for call, args in zip(reply.calls.values(), arguments):
         name = call["name"]
         if not isinstance(args, dict):
           result = args
